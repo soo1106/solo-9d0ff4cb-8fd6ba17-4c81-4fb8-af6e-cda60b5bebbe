@@ -3,9 +3,13 @@
 核心规则（对应需求）：
 1. 最多六个环境变量，每台机器各填一份初始值；先各打一次原始 ZIP。
 2. 每轮试跑取一个候选子集（基准机变量值覆盖复现机对应值），重新打包并逐字节对照基准 ZIP。
-3. 候选按 |子集| 升序枚举；同一子集只跑一次，追加试跑沿用已有输入与结果，不重跑。
-4. 找到的第一个成功配置即改动最少的成功配置；
-   仅当所有比它更小的子集都验证失败后，才标记为"已证最少"。
+3. 候选按 |子集| 升序枚举；每次打包尝试（含写盘失败）都计一次试跑次数；
+   已完成逐字节比对的组合只跑一次，追加试跑沿用其结果，不重跑。
+4. 写盘失败（未完成字节比对）的组合不算"已验证"：本轮剩余次数照常推进其他组合，
+   失败组合留到下次追加时优先补跑；补跑与首次试跑共用同一次数上限。
+5. 成功配置 = 已完成比对且一致的组合中改动最少的一个；补跑跑出更小的成功组合时，
+   结论与页面展示随之切换。仅当所有比它更小的子集都已完成比对且不一致，
+   才标记为"已证最少"；写盘失败的组合会阻止该标记，直到补跑出结果。
 """
 from __future__ import annotations
 
@@ -106,23 +110,55 @@ class Experiment:
         self.runs.append(run)
         return run
 
-    def _all_smaller_subsets_failed(self, k: int) -> bool:
-        """所有大小 < k 的候选是否都已经跑过且失败。
+    def _failed_subsets(self) -> list[list[str]]:
+        """最新一次试跑写盘失败、尚未完成逐字节比对的组合（按候选顺序，即改动数升序）。
 
-        枚举范围只限"两台机器值不同"的变量——同值变量不会生成候选。
+        只有 ok=False（打包没出产物）的组合才需要补跑；ok=True 的组合无论比对
+        结果如何都已完成验证，沿用原结果，不再重跑。
         """
-        tried = {tuple(r.subset) for r in self.runs if r.kind == "trial"}
+        latest: dict[tuple[str, ...], Run] = {}
+        for r in self.runs:
+            if r.kind == "trial":
+                latest[tuple(r.subset)] = r  # runs 按执行顺序追加，后者覆盖前者
+        return [list(combo) for combo in self.candidates
+                if combo in latest and not latest[combo].ok]
+
+    def _all_smaller_subsets_failed(self, k: int) -> bool:
+        """所有大小 < k 的候选是否都已完成逐字节比对且与基准不一致。
+
+        写盘失败（ok=False）的组合不算"已比对"——它还欠一次补跑，
+        在补跑出结果之前不能标记"已证最少"。同一组合可能有多条记录
+        （失败后补跑），只看最新一条。
+        """
+        latest: dict[tuple[str, ...], Run] = {}
+        for r in self.runs:
+            if r.kind == "trial":
+                latest[tuple(r.subset)] = r
         diff_vars = [n for n in VAR_NAMES
                      if self.baseline_values[n] != self.repro_values[n]]
         for size in range(1, k):
             for combo in itertools.combinations(diff_vars, size):
-                if combo not in tried:
-                    return False
-                run = next(r for r in self.runs
-                           if r.kind == "trial" and tuple(r.subset) == combo)
-                if not run.ok or run.match_baseline:
-                    return False
+                run = latest.get(combo)
+                if run is None or not run.ok:
+                    return False  # 未跑或写盘失败：尚未完成比对
+                if run.match_baseline:
+                    return False  # 更小的组合已经成功
         return True
+
+    def _refresh_conclusion(self) -> None:
+        """根据全部历史试跑重算成功配置与"已证最少"。
+
+        成功配置 = 已完成逐字节比对且一致的组合中改动最少的一个（并列取先跑到的）。
+        补跑跑出改动更少的成功组合时，结论随之切换到该组合。
+        """
+        best: Run | None = None
+        for r in self.runs:
+            if r.kind == "trial" and r.ok and r.match_baseline:
+                if best is None or len(r.subset) < len(best.subset):
+                    best = r
+        self.success_run = best
+        if best is not None:
+            self.proven_minimal = self._all_smaller_subsets_failed(len(best.subset))
 
     # ------------------------------------------------------------------ 对外操作
     def initialize(self, baseline: dict[str, str], repro: dict[str, str],
@@ -179,7 +215,13 @@ class Experiment:
             return self.state()
 
     def add_and_run(self, extra_budget: int) -> dict:
-        """追加试跑次数并立即执行，直到次数用完、候选耗尽或得到结论。"""
+        """追加试跑次数并立即执行，直到次数用完、候选耗尽或得到结论。
+
+        每轮开始时把此前写盘失败的组合快照到补跑队列最前面（它们按候选顺序
+        排列，改动数不大于任何未跑组合，先补跑不破坏升序枚举）；本轮内新失败
+        的组合留到下次追加——写盘故障通常不会在一次调用内自愈，立即重试只会
+        白耗次数。补跑与首次试跑共用同一次数上限，每次打包尝试都计一次。
+        """
         with self.lock:
             if not self.initialized:
                 raise ValueError("实验尚未初始化")
@@ -187,33 +229,27 @@ class Experiment:
                 raise ValueError("追加次数必须是非负整数")
             self.budget_limit += extra_budget
 
-            while self.budget_used < self.budget_limit and self.cursor < len(self.candidates):
-                # 已找到成功配置后，只需继续验证是否"已证最少"，证明完即停
+            retry = self._failed_subsets()
+            while self.budget_used < self.budget_limit:
+                # 已找到成功配置且已证最少后，无需继续
                 if self.success_run is not None and self.proven_minimal:
                     break
-                subset = list(self.candidates[self.cursor])
-                self.cursor += 1
-                # 同一配置只跑一次（防御性：正常调度下不会重复）
-                if any(r.kind == "trial" and r.subset == subset for r in self.runs):
-                    continue
+                if retry:
+                    subset = retry.pop(0)  # 补跑：上次写盘失败的组合
+                elif self.cursor < len(self.candidates):
+                    subset = list(self.candidates[self.cursor])  # 首跑：新候选
+                    self.cursor += 1
+                else:
+                    break
 
                 merged = dict(self.repro_values)
                 for name in subset:
                     merged[name] = self.baseline_values[name]
-                run = self._run_pack(
+                self._run_pack(
                     f"trial-{self.budget_used + 1:03d}", "trial", merged, subset
                 )
                 self.budget_used += 1
-
-                if run.ok and run.match_baseline and self.success_run is None:
-                    # 按大小升序枚举，第一个成功的就是改动最少的成功配置
-                    self.success_run = run
-                    k = len(subset)
-                    self.proven_minimal = self._all_smaller_subsets_failed(k)
-                elif self.success_run is not None:
-                    # 继续推进"已证最少"判定
-                    k = len(self.success_run.subset)
-                    self.proven_minimal = self._all_smaller_subsets_failed(k)
+                self._refresh_conclusion()
             return self.state()
 
     # ------------------------------------------------------------------ 序列化
@@ -221,6 +257,7 @@ class Experiment:
         with self.lock:
             diff_vars = [n for n in VAR_NAMES
                          if self.baseline_values.get(n) != self.repro_values.get(n)]
+            failed = self._failed_subsets()
             return {
                 "initialized": self.initialized,
                 "variables": VARIABLES,
@@ -228,7 +265,10 @@ class Experiment:
                 "repro_values": dict(self.repro_values),
                 "diff_vars": diff_vars,
                 "candidates_total": len(self.candidates),
-                "candidates_pending": len(self.candidates) - self.cursor,
+                # 待比对 = 尚未跑过的候选 + 写盘失败待补跑的组合
+                "candidates_pending": len(self.candidates) - self.cursor + len(failed),
+                "retry_pending": len(failed),
+                "retry_subsets": failed,
                 "budget_used": self.budget_used,
                 "budget_limit": self.budget_limit,
                 "proven_minimal": self.proven_minimal,

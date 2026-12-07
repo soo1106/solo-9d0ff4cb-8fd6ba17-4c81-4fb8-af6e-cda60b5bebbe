@@ -9,6 +9,9 @@
   T5 原始包已一致：零改动，直接已证最少
   T6 match=True 的试跑 ZIP 与基准 ZIP 在磁盘上确实逐字节相同
   T7 HTTP 层：initialize / run / state / 下载 ZIP / 下载失败 404
+  T8 写盘故障：失败组合留待下次追加补跑、补跑与首跑共用次数、已比对组合不重跑
+  T9 补跑跑出改动更少的成功组合时，结论切换到该组合并重新判定已证最少
+  T10 HTTP 层续跑：写盘故障经 API 复现，排除故障后追加补跑成功
 """
 import itertools
 import os
@@ -18,6 +21,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from packager import zip_packager  # noqa: E402
 from web import app as app_module  # noqa: E402
 from web.app import app  # noqa: E402
 from web.experiment import Experiment, VAR_NAMES  # noqa: E402
@@ -205,4 +209,131 @@ try:
     check(r.status_code == 200 and "最少环境变量" in r.get_data(as_text=True), "首页正常渲染")
 finally:
     pass
+
+# -------------------------------------------------- 写盘故障模拟工具（T8/T9/T10 共用）
+_real_build_zip = zip_packager.build_zip
+_fault = {"remaining": 0}  # 接下来多少次"试跑"打包写盘失败
+
+
+def _flaky_build_zip(src, out, cfg, log):
+    """模拟写盘故障：仅对试跑产物（trial-*.zip）按计数注入 OSError。"""
+    if _fault["remaining"] > 0 and os.path.basename(out).startswith("trial"):
+        _fault["remaining"] -= 1
+        raise OSError(28, "No space left on device")
+    return _real_build_zip(src, out, cfg, log)
+
+
+zip_packager.build_zip = _flaky_build_zip
+
+# ---------------------------------------------------------------- T8 写盘故障与补跑
+print("T8 写盘故障：失败组合留待补跑、共用次数、已比对组合不重跑")
+exp, work = new_experiment()
+try:
+    # PACK_SORT 影响字节、PACK_LOG_LEVEL 不影响字节：
+    # {SORT} 与 {SORT,LOG_LEVEL} 会对齐成功，{LOG_LEVEL} 必然不一致
+    repro = dict(BASE, PACK_SORT="reverse", PACK_LOG_LEVEL="DEBUG")
+    st = exp.initialize(BASE, repro, budget=0)
+    check(st["candidates_total"] == 3, "两个差异变量共 3 个候选")
+
+    _fault["remaining"] = 1  # 首次试跑 {PACK_SORT} 写盘失败
+    st = exp.add_and_run(2)
+    trials = [r for r in st["runs"] if r["kind"] == "trial"]
+    check([t["subset"] for t in trials] == [["PACK_SORT"], ["PACK_LOG_LEVEL"]],
+          "写盘失败后本轮剩余次数照常试其他组合")
+    check(trials[0]["ok"] is False and "打包失败" in trials[0]["error"],
+          "首组试跑写盘失败并记录错误")
+    check(trials[1]["ok"] is True and trials[1]["match_baseline"] is False,
+          "第二组完成比对且不一致")
+    check(st["budget_used"] == 2, "写盘失败的尝试也计入试跑次数")
+    check(st["success"] is None, "尚无成功配置")
+    check(st["candidates_pending"] == 2 and st["retry_pending"] == 1,
+          "待比对 = 未跑 1 组 + 写盘失败待补跑 1 组")
+    check(st["retry_subsets"] == [["PACK_SORT"]], "待补跑组合正是写盘失败的那组")
+
+    _fault["remaining"] = 1  # 故障未排除：补跑仍失败，组合继续留待下次
+    st = exp.add_and_run(1)
+    check(st["budget_used"] == 3 and st["retry_pending"] == 1,
+          "故障未排除时补跑仍失败并计次数，组合留待下次追加")
+    trials = [r for r in st["runs"] if r["kind"] == "trial"]
+    check(len([t for t in trials if t["subset"] == ["PACK_SORT"]]) == 2,
+          "失败组合被补跑一次（仍失败）")
+
+    # 故障排除后追加：补跑成功，且本轮不再重跑已完成比对的组合
+    st = exp.add_and_run(2)
+    check(st["success"] is not None and st["success"]["subset"] == ["PACK_SORT"],
+          "排除故障后补跑成功，单变量组合即对齐")
+    check(st["proven_minimal"] is True, "没有更小的非空改法 → 已证最少")
+    check(st["budget_used"] == 4, "补跑与首跑共用次数：共 4 次打包尝试")
+    check(st["retry_pending"] == 0, "无待补跑组合")
+    trials = [r for r in st["runs"] if r["kind"] == "trial"]
+    check(len([t for t in trials if t["subset"] == ["PACK_LOG_LEVEL"]]) == 1,
+          "已完成比对的组合沿用原结果，没有重跑")
+    check(len([t for t in trials if t["subset"] == ["PACK_SORT"]]) == 3,
+          "失败组合的历次尝试都保留在明细中")
+    check(read(exp.success_run.zip_path) == read(exp.baseline_run.zip_path),
+          "补跑成功的 ZIP 与基准 ZIP 逐字节相同")
+finally:
+    shutil.rmtree(work, ignore_errors=True)
+
+# ---------------------------------------------------------------- T9 成功组合切换
+print("T9 补跑找到改动更少的成功组合：结论与展示 ZIP 随之切换")
+exp, work = new_experiment()
+try:
+    repro = dict(BASE, PACK_SORT="reverse", PACK_LOG_LEVEL="DEBUG")
+    exp.initialize(BASE, repro, budget=0)
+    _fault["remaining"] = 1  # {PACK_SORT} 写盘失败
+    st = exp.add_and_run(3)
+    check(st["success"] is not None and
+          st["success"]["subset"] == ["PACK_SORT", "PACK_LOG_LEVEL"],
+          "双变量组合先成功")
+    check(st["proven_minimal"] is False,
+          "更小的 {PACK_SORT} 写盘失败未比对 → 不能标已证最少")
+    check(st["retry_pending"] == 1, "仍有一组待补跑")
+
+    st = exp.add_and_run(1)  # 故障已排除
+    check(st["success"]["subset"] == ["PACK_SORT"],
+          "补跑跑出单变量成功组合，结论切换到该组合")
+    check(st["proven_minimal"] is True, "切换后立即满足已证最少")
+    check(st["budget_used"] == 4, "补跑计入共用次数")
+    check(read(exp.success_run.zip_path) == read(exp.baseline_run.zip_path),
+          "切换后的成功 ZIP 与基准 ZIP 逐字节相同")
+    t3 = next(r for r in st["runs"] if r["run_id"] == "trial-003")
+    check(t3["ok"] and t3["match_baseline"], "原双变量成功记录保留在明细中")
+finally:
+    shutil.rmtree(work, ignore_errors=True)
+
+# ---------------------------------------------------------------- T10 HTTP 层续跑
+print("T10 HTTP 层：写盘故障后经 API 追加补跑")
+client = app.test_client()
+try:
+    _fault["remaining"] = 1
+    r = client.post("/api/initialize", json={
+        "baseline": BASE,
+        "repro": dict(BASE, PACK_SORT="reverse", PACK_LOG_LEVEL="DEBUG"),
+        "budget": 2})
+    check(r.status_code == 200, "initialize 成功（含写盘失败的试跑）")
+    check(r.json["success"] is None and r.json["retry_pending"] == 1
+          and r.json["candidates_pending"] == 2,
+          "API 状态暴露待补跑组合与待比对数")
+    failed_id = next(t["run_id"] for t in r.json["runs"]
+                     if t["kind"] == "trial" and not t["ok"])
+    r = client.get(f"/api/runs/{failed_id}/zip")
+    check(r.status_code == 404, "写盘失败的试跑没有 ZIP 可下载")
+
+    r = client.post("/api/run", json={"extra_budget": 2})  # 故障已排除
+    check(r.status_code == 200 and r.json["success"]["subset"] == ["PACK_SORT"],
+          "追加后自动补跑失败组合并成功")
+    check(r.json["proven_minimal"] is True and r.json["retry_pending"] == 0,
+          "补跑后已证最少且无待补跑")
+    suc_id = r.json["success"]["run_id"]
+    r_suc = client.get(f"/api/runs/{suc_id}/zip")
+    r_base = client.get("/api/runs/baseline/zip")
+    check(r_suc.status_code == 200 and r_suc.data == r_base.data,
+          "下载的成功 ZIP 与基准 ZIP 逐字节一致")
+    r = client.get("/api/state")
+    check(r.json["success"]["subset"] == ["PACK_SORT"], "轮询状态同样反映切换后的结论")
+finally:
+    _fault["remaining"] = 0
+    zip_packager.build_zip = _real_build_zip
+
 print(f"\n全部通过：{passed} 项断言")
