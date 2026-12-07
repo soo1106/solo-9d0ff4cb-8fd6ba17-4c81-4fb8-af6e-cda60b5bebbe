@@ -1,0 +1,7 @@
+.git
+.gitignore
+workdata
+**/__pycache__
+*.pyc
+*.zip
+README.md

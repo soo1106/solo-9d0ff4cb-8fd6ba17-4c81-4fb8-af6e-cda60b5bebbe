@@ -1,0 +1,19 @@
+services:
+  zip-align:
+    build: .
+    image: zip-repro-align:latest
+    container_name: zip-repro-align
+    ports:
+      - "8000:8000"
+    environment:
+      # 试跑产物 ZIP 的落盘目录（容器内），挂载到命名卷便于留存
+      EXPERIMENT_WORKDIR: /data/workdata
+    volumes:
+      - zip-workdata:/data/workdata
+    restart: unless-stopped
+    # 实验状态保存在单进程内存中：禁止水平扩容，多副本会各自持有独立状态
+    deploy:
+      replicas: 1
+
+volumes:
+  zip-workdata:

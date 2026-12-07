@@ -1,0 +1,12 @@
+# 运行产物
+workdata/
+*.zip
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+# 编辑器/系统
+.DS_Store
+.idea/
+.vscode/

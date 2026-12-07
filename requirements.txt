@@ -1,0 +1,9 @@
+Flask==3.1.3
+gunicorn==22.0.0
+# 传递依赖一并锁定，保证两台机器装出同一组包
+blinker==1.9.0
+click==8.5.1
+itsdangerous==2.2.0
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+Werkzeug==3.1.9

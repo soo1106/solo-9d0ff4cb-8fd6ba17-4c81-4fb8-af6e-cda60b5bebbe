@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZIP 复现对齐 · 最少环境变量实验台</title>
+<style>
+  :root { --line:#d9dde3; --bg:#f5f6f8; --blue:#2563eb; --green:#15803d; --red:#b91c1c; --amber:#a16207; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: "PingFang SC","Microsoft YaHei",system-ui,sans-serif; background:var(--bg); color:#1f2937; }
+  header { background:#111827; color:#fff; padding:16px 24px; }
+  header h1 { margin:0; font-size:20px; }
+  header p { margin:6px 0 0; color:#9ca3af; font-size:13px; }
+  main { max-width:1180px; margin:20px auto; padding:0 16px; display:grid; gap:16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:18px; }
+  .card h2 { margin:0 0 12px; font-size:16px; }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  th { background:#f3f4f6; font-weight:600; }
+  input[type=text], input[type=number] { width:100%; padding:6px 8px; border:1px solid var(--line); border-radius:6px; font-size:13px; font-family:ui-monospace,Menlo,Consolas,monospace; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  button { border:0; border-radius:7px; padding:9px 18px; font-size:14px; cursor:pointer; }
+  button.primary { background:var(--blue); color:#fff; }
+  button.ghost { background:#e5e7eb; color:#111827; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; }
+  .badge.green { background:#dcfce7; color:var(--green); }
+  .badge.red { background:#fee2e2; color:var(--red); }
+  .badge.amber { background:#fef3c7; color:var(--amber); }
+  .badge.gray { background:#e5e7eb; color:#374151; }
+  .mono { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; word-break:break-all; }
+  .muted { color:#6b7280; font-size:12px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  @media (max-width:860px){ .grid2 { grid-template-columns:1fr; } }
+  .stat { display:flex; gap:24px; flex-wrap:wrap; font-size:13px; }
+  .stat b { font-size:18px; display:block; }
+  .error-box { background:#fef2f2; border:1px solid #fecaca; color:var(--red); padding:10px 14px; border-radius:8px; font-size:13px; display:none; }
+  details { margin-top:8px; }
+  details summary { cursor:pointer; font-size:12px; color:#374151; }
+  pre.logs { background:#0b1220; color:#cbd5e1; padding:10px; border-radius:8px; font-size:11px; max-height:220px; overflow:auto; white-space:pre-wrap; }
+  a.zip { font-size:12px; color:var(--blue); text-decoration:none; }
+  .diff-hint { color:var(--amber); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ZIP 复现对齐 · 最少环境变量实验台</h1>
+  <p>同一份源码换台机器打包 ZIP 就变了：填入两台机器的环境变量，逐组试跑，找出要对齐的最少变量。内置确定性样例打包器（仅标准库）。</p>
+</header>
+<main>
+  <div id="error" class="error-box"></div>
+
+  <section class="card">
+    <h2>1. 两台机器的环境变量（最多六个）与试跑次数</h2>
+    <form id="form">
+      <table>
+        <thead><tr><th style="width:22%">变量</th><th style="width:39%">基准机（对齐目标）</th><th style="width:39%">复现机（待修正）</th></tr></thead>
+        <tbody id="var-rows"></tbody>
+      </table>
+      <div class="row" style="margin-top:14px">
+        <label style="font-size:13px">试跑次数：
+          <input id="budget" type="number" min="0" value="0" style="width:110px">
+        </label>
+        <button class="primary" type="submit">各打一次原始 ZIP 并建实验</button>
+        <button class="ghost" type="button" id="fill-demo">填入演示数据</button>
+        <span class="muted">候选子集按“改动变量数”升序枚举；同一配置只跑一次，追加试跑不重跑历史。</span>
+      </div>
+    </form>
+  </section>
+
+  <section class="card" id="status-card" style="display:none">
+    <h2>2. 实验状态</h2>
+    <div class="stat">
+      <div>候选子集总数<b id="s-total">-</b></div>
+      <div>剩余未跑<b id="s-pending">-</b></div>
+      <div>已用试跑 / 次数上限<b id="s-budget">-</b></div>
+      <div>值不同的变量数<b id="s-diff">-</b></div>
+      <div>结论<b id="s-verdict">-</b></div>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <label style="font-size:13px">追加试跑次数：
+        <input id="extra" type="number" min="0" value="5" style="width:110px">
+      </label>
+      <button class="primary" type="button" id="run-more">追加并继续试跑</button>
+      <span class="muted" id="run-hint"></span>
+    </div>
+  </section>
+
+  <section class="card" id="zip-card" style="display:none">
+    <h2>3. 原始 ZIP 与结论</h2>
+    <div class="grid2" id="zip-summary"></div>
+  </section>
+
+  <section class="card" id="runs-card" style="display:none">
+    <h2>4. 试跑明细（按执行顺序）</h2>
+    <table>
+      <thead><tr>
+        <th>#</th><th>改动子集（基准值覆盖复现值）</th><th>结果</th>
+        <th>SHA-256 前 12 位 / 大小</th><th>ZIP</th><th>详情</th>
+      </tr></thead>
+      <tbody id="runs-body"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const VAR_DEFS = {{ state.variables | tojson }};
+let state = {{ state | tojson }};
+
+const DEMO = {
+  baseline: {
+    PACK_COMPRESS:"1", PACK_COMPRESS_LEVEL:"6", PACK_TIMESTAMP:"1700000000",
+    PACK_SORT:"name", PACK_OWNER:"1000:1000", PACK_LOG_LEVEL:"INFO"
+  },
+  repro: {
+    PACK_COMPRESS:"0", PACK_COMPRESS_LEVEL:"9", PACK_TIMESTAMP:"1672531200",
+    PACK_SORT:"reverse", PACK_OWNER:"33:33", PACK_LOG_LEVEL:"DEBUG"
+  }
+};
+
+function showError(msg){
+  const box = document.getElementById("error");
+  if(!msg){ box.style.display="none"; box.textContent=""; return; }
+  box.style.display="block"; box.textContent=msg;
+}
+
+function buildForm(){
+  const tbody = document.getElementById("var-rows");
+  tbody.innerHTML = VAR_DEFS.map(v => `
+    <tr>
+      <td><b>${v.name}</b><div class="muted">${v.label}</div></td>
+      <td><input type="text" data-side="baseline" data-name="${v.name}"></td>
+      <td><input type="text" data-side="repro" data-name="${v.name}"></td>
+    </tr>`).join("");
+}
+
+function fillForm(data){
+  document.querySelectorAll("input[data-side]").forEach(inp => {
+    inp.value = (data[inp.dataset.side] || {})[inp.dataset.name] ?? "";
+  });
+}
+
+function readForm(){
+  const out = {baseline:{}, repro:{}};
+  document.querySelectorAll("input[data-side]").forEach(inp => {
+    out[inp.dataset.side][inp.dataset.name] = inp.value;
+  });
+  return out;
+}
+
+function short(sha){ return sha ? sha.slice(0,12) : "-"; }
+function fmtSize(n){ return n==null ? "-" : n + " B"; }
+
+function verdictHtml(s){
+  if(s.baseline && s.repro && s.baseline.sha256 === s.repro.sha256)
+    return `<span class="badge green">原始包已一致 · 零改动即对齐（已证最少）</span>`;
+  if(s.success && s.proven_minimal)
+    return `<span class="badge green">已证最少：改 ${s.success.subset.length} 个变量即可对齐</span>`;
+  if(s.success)
+    return `<span class="badge amber">已找到 ${s.success.subset.length} 变量成功配置，更小改法尚未全部验证</span>`;
+  if(s.candidates_pending === 0 && s.candidates_total > 0)
+    return `<span class="badge red">全部候选均失败，无法仅靠这些变量对齐</span>`;
+  return `<span class="badge gray">试跑中 / 待追加次数</span>`;
+}
+
+function zipLine(run, title){
+  if(!run) return `<div><b>${title}</b><div class="muted">未生成</div></div>`;
+  if(!run.ok) return `<div><b>${title}</b><div class="badge red">打包失败：${run.error}</div></div>`;
+  return `<div><b>${title}</b>
+    <div class="mono">sha256: ${run.sha256}</div>
+    <div class="muted">${fmtSize(run.size)} · <a class="zip" href="/api/runs/${run.run_id}/zip">下载 ${run.run_id}.zip</a></div></div>`;
+}
+
+function render(){
+  if(!state.initialized){
+    ["status-card","zip-card","runs-card"].forEach(id => document.getElementById(id).style.display="none");
+    return;
+  }
+  document.getElementById("status-card").style.display="block";
+  document.getElementById("zip-card").style.display="block";
+  document.getElementById("runs-card").style.display="block";
+
+  document.getElementById("s-total").textContent = state.candidates_total;
+  document.getElementById("s-pending").textContent = state.candidates_pending;
+  document.getElementById("s-budget").textContent = `${state.budget_used} / ${state.budget_limit}`;
+  document.getElementById("s-diff").textContent = state.diff_vars.length;
+  document.getElementById("s-verdict").innerHTML = verdictHtml(state);
+  document.getElementById("run-hint").textContent =
+    state.candidates_pending === 0 ? "候选子集已全部跑完。" :
+    (state.success && state.proven_minimal ? "已证最少，无需继续；仍可追加验证其余子集。" : "");
+
+  const zs = document.getElementById("zip-summary");
+  zs.innerHTML = zipLine(state.baseline,"基准机原始 ZIP") + zipLine(state.repro,"复现机原始 ZIP");
+  if(state.success){
+    zs.innerHTML += `<div style="grid-column:1/-1">${zipLine(state.success,
+      `✅ 最少成功配置（改动 ${state.success.subset.length} 个：${state.success.subset.join(", ")}）`)}</div>`;
+  }
+
+  const trials = state.runs.filter(r => r.kind === "trial");
+  document.getElementById("runs-body").innerHTML = trials.map((r,i) => {
+    const result = !r.ok ? `<span class="badge red">打包失败</span>`
+      : r.match_baseline ? `<span class="badge green">逐字节一致 ✓</span>`
+      : `<span class="badge red">不一致</span><div class="diff-hint">首个差异字节偏移 ${r.first_diff}</div>`;
+    const changed = r.subset.map(n => {
+      const v = r.values[n];
+      return `<div><b>${n}</b> = <span class="mono">${v ?? ""}</span></div>`;
+    }).join("");
+    return `<tr>
+      <td>${i+1}</td>
+      <td>${changed || "<span class='muted'>（空集）</span>"}<div class="muted">${r.error || ""}</div></td>
+      <td>${result}</td>
+      <td class="mono">${short(r.sha256)}<div class="muted">${fmtSize(r.size)}</div></td>
+      <td>${r.ok ? `<a class="zip" href="/api/runs/${r.run_id}/zip">下载</a>` : "-"}</td>
+      <td><details><summary>打包日志</summary><pre class="logs">${(r.logs||[]).join("\\n")}</pre></details></td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="6" class="muted">还没有试跑（试跑次数为 0）。在上方追加次数后继续。</td></tr>`;
+}
+
+async function post(url, body){
+  showError("");
+  const resp = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+  const data = await resp.json();
+  if(!resp.ok){ showError(data.error || "请求失败"); throw new Error(data.error); }
+  state = data; render();
+}
+
+document.getElementById("form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const vals = readForm();
+  await post("/api/initialize", {...vals, budget: Number(document.getElementById("budget").value)});
+});
+document.getElementById("fill-demo").addEventListener("click", () => fillForm(DEMO));
+document.getElementById("run-more").addEventListener("click", async () => {
+  await post("/api/run", {extra_budget: Number(document.getElementById("extra").value)});
+});
+document.getElementById("extra").addEventListener("keydown", e => {
+  if(e.key === "Enter") document.getElementById("run-more").click();
+});
+
+buildForm();
+if(state.initialized) fillForm({baseline:state.baseline_values, repro:state.repro_values});
+render();
+</script>
+</body>
+</html>
